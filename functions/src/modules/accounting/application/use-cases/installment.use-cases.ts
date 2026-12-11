@@ -7,6 +7,7 @@ import type { AccountingPeriod, Actor, EntityWithId, FinancialMovementDocument, 
 import type { AccountingDataAccess, AccountingTransactionManager } from '../../domain/ports.js';
 import {
   assertIsRecord,
+  assertMemberFeeNoteMatchesPeriods,
   calculateAmountFromBps,
   ensureAuthenticatedActor,
   ensureStaff,
@@ -23,6 +24,7 @@ import { assertCashOperationDateAllowed } from '../cash-closure-guards.js';
 import { createPostedMovement } from '../movement-helpers.js';
 import { assertChargeNotLockedByPartialPlan } from '../member-fee-plan-lock.js';
 import { buildMemberFeeChargeCreateData, computeFeePreviewInternal } from './fee.use-cases.js';
+import { resolveChargeSettlement, resolveStoredPaidAmount } from './member-fee-payment.use-cases.js';
 
 type MemberFeeChargeSnapshot = { id: string } & Omit<
   MemberFeeChargeDocument,
@@ -39,7 +41,7 @@ type MemberFeePlanAllocation = {
 };
 
 function isAccountingPeriod(value: unknown): value is AccountingPeriod {
-  return typeof value === 'string' && /^\d{4}-\d{2}$/.test(value);
+  return typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
 }
 
 function readMemberFeePlanAllocations(metadata: Record<string, unknown> | null | undefined): MemberFeePlanAllocation[] {
@@ -69,50 +71,10 @@ function readMemberFeePlanAllocations(metadata: Record<string, unknown> | null |
   });
 }
 
-function isOpenMemberFeeCharge(charge: EntityWithId<MemberFeeChargeDocument>) {
-  return charge.status === 'pending' || charge.status === 'overdue';
-}
-
-async function resolveLegacyMemberFeeAllocation(
-  dataAccess: AccountingDataAccess,
-  root: EntityWithId<FinancialMovementDocument>,
-): Promise<MemberFeePlanAllocation[]> {
-  const memberId = root.thirdPartyType === 'member' ? root.thirdPartyId : null;
-  const period = root.metadata?.periodMonth;
-  if (!memberId || !isAccountingPeriod(period)) return [];
-
-  const member = await dataAccess.members.getById(memberId);
-  if (!member) return [];
-  const pages = await Promise.all([
-    dataAccess.memberFeeCharges.listPage({ memberId, period, limit: 100 }),
-    ...(member.familyGroupId
-      ? [dataAccess.memberFeeCharges.listPage({ familyGroupId: member.familyGroupId, period, limit: 100 })]
-      : []),
-  ]);
-  const candidates = new Map<string, EntityWithId<MemberFeeChargeDocument>>();
-  pages.flatMap((page) => page.items)
-    .filter(isOpenMemberFeeCharge)
-    .forEach((charge) => candidates.set(charge.id, charge));
-  if (candidates.size !== 1) return [];
-
-  const charge = [...candidates.values()][0]!;
-  return [{
-    chargeId: charge.id,
-    period,
-    settlementAmountMinor: charge.settlementAmountMinor ?? charge.finalAmountMinor,
-    discountPctBps: charge.paymentDiscountPctBps ?? 0,
-    discountAmountMinor: charge.paymentDiscountAmountMinor ?? 0,
-    discountMode: charge.paymentDiscountMode ?? 'none',
-  }];
-}
-
-type MemberFeeChargeWriteAction = 
-  | { type: 'create'; data: any }
-  | { type: 'update'; id: string; data: any };
+type MemberFeeChargeWriteAction = { id: string; data: any };
 
 async function prepareCompletedMemberFeeRenewals(params: {
   dataAccess: AccountingDataAccess;
-  actorUid: string;
   root: EntityWithId<FinancialMovementDocument>;
   paidAt: Date;
 }): Promise<MemberFeeChargeWriteAction[]> {
@@ -127,48 +89,23 @@ async function prepareCompletedMemberFeeRenewals(params: {
     : params.root.thirdPartyType === 'member'
       ? params.root.thirdPartyId
       : null;
-  if (!memberId) return actions;
+  assertCondition(memberId, 'failed-precondition', 'El plan no identifica al socio.');
 
   const member = await params.dataAccess.members.getById(memberId);
-  if (!member) return actions;
-  const storedAllocations = readMemberFeePlanAllocations(params.root.metadata);
-  const allocations = storedAllocations.length > 0
-    ? storedAllocations
-    : await resolveLegacyMemberFeeAllocation(params.dataAccess, params.root);
+  assertCondition(member, 'not-found', 'No existe el socio asociado al plan.');
+  const allocations = readMemberFeePlanAllocations(params.root.metadata);
+  assertCondition(allocations.length > 0, 'failed-precondition', 'El plan no tiene cuotas vinculadas.');
 
   for (const allocation of allocations) {
-    let charge: MemberFeeChargeSnapshot | null = allocation.chargeId
+    const charge: MemberFeeChargeSnapshot | null = allocation.chargeId
       ? await params.dataAccess.memberFeeCharges.getById(allocation.chargeId)
       : null;
-
-    let createData: any = null;
-    if (!charge) {
-      const preview = await computeFeePreviewInternal({
-        dataAccess: params.dataAccess,
-        memberId,
-        period: allocation.period,
-      });
-      charge = await params.dataAccess.memberFeeCharges.findDuplicate({
-        memberId: preview.billingMode === 'per_member' ? preview.memberId : preview.holderMemberId ?? null,
-        familyGroupId: preview.billingMode === 'single_group_charge' ? preview.familyGroupId ?? null : null,
-        period: preview.period,
-        billingMode: preview.billingMode,
-      });
-      if (!charge) {
-        createData = buildMemberFeeChargeCreateData({
-          preview,
-          actorUid: params.actorUid,
-          dueDate: new Date(allocation.period + '-01T00:00:00-03:00'),
-          notes: 'Cuota creada al completar un plan de pagos parciales.',
-        });
-        charge = { ...createData, id: 'temp-id' };
-      }
-    }
-
-    const resolvedCharge = charge!;
+    assertCondition(charge, 'failed-precondition', 'No existe la cuota vinculada al plan.');
+    const resolvedCharge = charge;
 
     const belongsToMember = resolvedCharge.memberId === memberId
-      || Boolean(member.familyGroupId && resolvedCharge.familyGroupId === member.familyGroupId);
+      || resolvedCharge.holderMemberId === memberId
+      || Boolean(member.familyGroupId && resolvedCharge.familyGroupId === member.familyGroupId && resolvedCharge.billingMode === 'single_group_charge');
     assertCondition(
       belongsToMember && resolvedCharge.period === allocation.period,
       'failed-precondition',
@@ -192,18 +129,12 @@ async function prepareCompletedMemberFeeRenewals(params: {
       paidFromRemaining,
       0,
     );
-    const usesLegacyUnpaidSettlement = resolvedCharge.settlementAmountMinor === resolvedCharge.finalAmountMinor
-      && previouslyPaidMinor === 0
-      && (resolvedCharge.paymentDiscountAmountMinor ?? 0) === 0;
-    const settlementAmountMinor = usesLegacyUnpaidSettlement
-      ? allocation.settlementAmountMinor
-      : resolvedCharge.settlementAmountMinor ?? allocation.settlementAmountMinor;
-    const paidAmountMinor = Math.min(previouslyPaidMinor + allocation.settlementAmountMinor, settlementAmountMinor);
-    const completed = paidAmountMinor >= settlementAmountMinor;
-
+    const settlementAmountMinor = resolvedCharge.settlementAmountMinor ?? resolvedCharge.finalAmountMinor;
+    const paidAmountMinor = previouslyPaidMinor + allocation.settlementAmountMinor;
+    assertCondition(paidAmountMinor === settlementAmountMinor, 'failed-precondition', 'El capital aplicado no cancela el saldo exacto de la cuota.');
     const updatePayload = {
-      status: completed ? 'paid' : resolvedCharge.status,
-      paidAt: completed ? Timestamp.fromDate(params.paidAt) : resolvedCharge.paidAt ?? null,
+      status: 'paid',
+      paidAt: Timestamp.fromDate(params.paidAt),
       paidAmountMinor,
       settlementAmountMinor,
       paidClubAmountMinor: paidAmountMinor,
@@ -212,16 +143,10 @@ async function prepareCompletedMemberFeeRenewals(params: {
       paymentDiscountAmountMinor: allocation.discountAmountMinor,
       paymentDiscountMode: allocation.discountMode,
       activePartialPlanId: null,
-      _completed: completed,
       _previousPaymentMovementIds: resolvedCharge.paymentMovementIds ?? [],
-      _previousPaidMovementId: resolvedCharge.paidMovementId ?? null,
     };
 
-    if (createData) {
-      actions.push({ type: 'create', data: { ...createData, ...updatePayload } });
-    } else {
-      actions.push({ type: 'update', id: resolvedCharge.id, data: updatePayload });
-    }
+    actions.push({ id: resolvedCharge.id, data: updatePayload });
   }
   return actions;
 }
@@ -234,17 +159,13 @@ async function applyCompletedMemberFeeRenewals(params: {
   paymentMovementIds: string[];
 }) {
   for (const action of params.actions) {
-    const { _completed, _previousPaymentMovementIds, _previousPaidMovementId, ...payload } = action.data;
+    const { _previousPaymentMovementIds, ...payload } = action.data;
     const finalPayload = {
       ...payload,
-      paidMovementId: _completed ? params.paymentMovementId : _previousPaidMovementId,
+      paidMovementId: params.paymentMovementId,
       paymentMovementIds: [...new Set([..._previousPaymentMovementIds, ...params.paymentMovementIds])],
     };
-    if (action.type === 'create') {
-      await params.dataAccess.memberFeeCharges.create(finalPayload, params.actorUid);
-    } else {
-      await params.dataAccess.memberFeeCharges.update(action.id, finalPayload, params.actorUid);
-    }
+    await params.dataAccess.memberFeeCharges.update(action.id, finalPayload, params.actorUid);
   }
 }
 
@@ -252,6 +173,7 @@ type ResolvedPlanAllocation = {
   allocation: MemberFeePlanAllocation;
   existingChargeId: string | null;
   createData: ReturnType<typeof buildMemberFeeChargeCreateData> | null;
+  settlement: Pick<MemberFeeChargeDocument, 'settlementAmountMinor' | 'remainingAmountMinor' | 'paymentDiscountPctBps' | 'paymentDiscountAmountMinor' | 'paymentDiscountMode'>;
 };
 
 function isMemberFeePlan(root: Pick<FinancialMovementDocument, 'categoryId' | 'categoryCodeSnapshot'>) {
@@ -268,15 +190,20 @@ async function resolvePlanAllocationsForLock(params: {
   actorUid: string;
   memberId: string;
   allocations: MemberFeePlanAllocation[];
+  operationDate: Date;
 }): Promise<ResolvedPlanAllocation[]> {
   const member = await params.dataAccess.members.getById(params.memberId);
   assertCondition(member, 'not-found', `No existe members/${params.memberId}.`);
+  assertCondition(member.status !== 'suspended' && !member.membershipBillingExempt, 'failed-precondition', 'El socio no admite cobros de cuota societaria.');
+  const config = await params.dataAccess.financialConfigs.getActive();
+  assertCondition(config, 'failed-precondition', 'No existe una configuracion financiera activa.');
   const resolved: ResolvedPlanAllocation[] = [];
   const seen = new Set<string>();
   for (const allocation of params.allocations) {
     let charge: EntityWithId<MemberFeeChargeDocument> | null = allocation.chargeId
       ? await params.dataAccess.memberFeeCharges.getById(allocation.chargeId)
       : null;
+    assertCondition(!allocation.chargeId || charge, 'not-found', 'La cuota seleccionada ya no existe. Actualiza las renovaciones.');
     let createData: ReturnType<typeof buildMemberFeeChargeCreateData> | null = null;
     if (!charge) {
       const preview = await computeFeePreviewInternal({ dataAccess: params.dataAccess, memberId: params.memberId, period: allocation.period });
@@ -316,7 +243,33 @@ async function resolvePlanAllocationsForLock(params: {
       assertCondition(!seen.has(charge.id), 'invalid-argument', 'La misma cuota no puede incluirse dos veces en el plan.');
       seen.add(charge.id);
     }
-    resolved.push({ allocation, existingChargeId: charge?.id ?? null, createData });
+    const snapshot = charge ?? createData!;
+    const quote = resolveChargeSettlement({
+      charge: snapshot,
+      config,
+      operationDate: params.operationDate,
+      applyEarlyPaymentDiscount: allocation.discountMode === 'automatic',
+    });
+    const previouslyPaid = resolveStoredPaidAmount(snapshot as MemberFeeChargeDocument, quote.settlementAmountMinor);
+    const available = quote.settlementAmountMinor - previouslyPaid;
+    assertCondition(
+      available > 0 && allocation.settlementAmountMinor === available
+        && allocation.discountPctBps === quote.discountPctBps
+        && allocation.discountAmountMinor === quote.discountAmountMinor
+        && allocation.discountMode === quote.discountMode,
+      'failed-precondition', 'El importe o descuento de la cuota cambio. Actualiza las renovaciones antes de crear el plan.',
+      { businessCode: 'QUOTE_CHANGED', action: 'REFRESH_QUOTE' },
+    );
+    resolved.push({
+      allocation, existingChargeId: charge?.id ?? null, createData,
+      settlement: {
+        settlementAmountMinor: quote.settlementAmountMinor,
+        remainingAmountMinor: available,
+        paymentDiscountPctBps: quote.discountPctBps,
+        paymentDiscountAmountMinor: quote.discountAmountMinor,
+        paymentDiscountMode: quote.discountMode,
+      },
+    });
   }
   return resolved;
 }
@@ -324,16 +277,43 @@ async function resolvePlanAllocationsForLock(params: {
 /** Antes de aceptar un abono, verifica que las cuotas del plan no se hayan cobrado por otra via. */
 async function assertPlanChargesStillOpen(dataAccess: AccountingDataAccess, root: EntityWithId<FinancialMovementDocument>) {
   if (!isMemberFeePlan(root)) return;
-  for (const allocation of readMemberFeePlanAllocations(root.metadata)) {
-    if (!allocation.chargeId) continue;
+  const allocations = readMemberFeePlanAllocations(root.metadata);
+  const rawAllocations = root.metadata?.memberFeeRenewalAllocations;
+  const memberId = root.thirdPartyType === 'member' ? root.thirdPartyId : null;
+  assertCondition(memberId && root.metadata?.memberFeeMemberId === memberId, 'failed-precondition', 'El plan no identifica al socio. Revisalo en Sincronizacion de cuotas.');
+  const member = await dataAccess.members.getById(memberId);
+  assertCondition(member, 'not-found', 'No existe el socio asociado al plan.');
+  assertCondition(
+    Array.isArray(rawAllocations) && allocations.length > 0 && allocations.length === rawAllocations.length
+      && new Set(allocations.map((allocation) => allocation.chargeId)).size === allocations.length
+      && allocations.every((allocation) => Boolean(allocation.chargeId))
+      && allocations.reduce((sum, allocation) => sum + allocation.settlementAmountMinor, 0) === root.installmentBaseAmountMinor,
+    'failed-precondition', 'El plan no tiene cuotas vinculadas o su capital no coincide. Revisalo en Sincronizacion de cuotas.',
+  );
+  for (const allocation of allocations) {
+    assertCondition(allocation.chargeId, 'failed-precondition', 'El plan no tiene una cuota vinculada.');
     const charge = await dataAccess.memberFeeCharges.getById(allocation.chargeId);
-    if (!charge) continue;
+    assertCondition(charge, 'failed-precondition', 'No existe la cuota vinculada al plan. Revisalo en Sincronizacion de cuotas.');
     assertCondition(
-      charge.status !== 'paid' && charge.status !== 'exempt',
+      charge.period === allocation.period && (charge.memberId === memberId || charge.holderMemberId === memberId
+        || Boolean(member.familyGroupId && charge.familyGroupId === member.familyGroupId && charge.billingMode === 'single_group_charge')),
+      'failed-precondition', 'La cuota vinculada no corresponde al socio y mes del plan.',
+    );
+    assertCondition(
+      charge.status === 'pending' || charge.status === 'overdue',
       'failed-precondition',
       `La cuota ${charge.period} ya fue cobrada por otra via. No se registran mas abonos en este plan para evitar un cobro duplicado; revisa el caso con administracion.`,
     );
     await assertChargeNotLockedByPartialPlan(dataAccess, charge, root.id);
+    assertCondition(charge.activePartialPlanId === root.id, 'failed-precondition', 'La cuota no esta reservada para este plan. Revisalo en Sincronizacion de cuotas.');
+    const settlement = charge.settlementAmountMinor ?? charge.finalAmountMinor;
+    const paid = resolveStoredPaidAmount(charge, settlement);
+    assertCondition(
+      settlement - paid === allocation.settlementAmountMinor
+        && (charge.paymentDiscountPctBps ?? 0) === allocation.discountPctBps
+        && (charge.paymentDiscountAmountMinor ?? 0) === allocation.discountAmountMinor,
+      'failed-precondition', 'El saldo de la cuota vinculada no coincide con el plan. Revisalo en Sincronizacion de cuotas.',
+    );
   }
 }
 
@@ -423,20 +403,29 @@ export async function createInstallmentPlanUseCase(params: {
     assertCondition(category, 'not-found', `No existe la categoria ${params.input.categoryId}.`);
     assertCondition(category.active, 'failed-precondition', `La categoria ${params.input.categoryId} esta inactiva.`);
 
-    const requestedAllocations = params.input.movementType === 'income' && category.id === FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria
+    const memberFeePlan = params.input.movementType === 'income' && category.id === FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria;
+    const requestedAllocations = memberFeePlan
       ? readMemberFeePlanAllocations(params.input.metadata)
       : [];
     const allocationMemberId = typeof params.input.metadata?.memberFeeMemberId === 'string'
       ? params.input.metadata.memberFeeMemberId
       : params.input.thirdPartyType === 'member' ? params.input.thirdPartyId ?? null : null;
     assertCondition(
-      requestedAllocations.length === 0 || Boolean(allocationMemberId),
+      !memberFeePlan || (Boolean(allocationMemberId) && params.input.thirdPartyType === 'member' && params.input.thirdPartyId === allocationMemberId),
       'invalid-argument',
       'El plan de cuotas societarias debe indicar el socio.',
     );
+    const rawAllocations = params.input.metadata?.memberFeeRenewalAllocations;
+    assertCondition(
+      !memberFeePlan || (Array.isArray(rawAllocations) && requestedAllocations.length > 0
+        && requestedAllocations.length === rawAllocations.length && requestedAllocations.length <= 100
+        && requestedAllocations.reduce((sum, allocation) => sum + allocation.settlementAmountMinor, 0) === params.input.baseAmountMinor),
+      'invalid-argument', 'El capital del plan debe coincidir con las cuotas societarias seleccionadas.',
+    );
     const resolvedAllocations = requestedAllocations.length > 0
-      ? await resolvePlanAllocationsForLock({ dataAccess, actorUid: actor.uid, memberId: allocationMemberId!, allocations: requestedAllocations })
+      ? await resolvePlanAllocationsForLock({ dataAccess, actorUid: actor.uid, memberId: allocationMemberId!, allocations: requestedAllocations, operationDate: params.input.operationDate })
       : [];
+    if (memberFeePlan) assertMemberFeeNoteMatchesPeriods(params.input.notes, requestedAllocations.map((allocation) => allocation.period));
 
     const interestAmountMinor = calculateAmountFromBps(params.input.baseAmountMinor, params.input.interestPctBps);
     const totalAmountMinor = params.input.baseAmountMinor + interestAmountMinor;
@@ -520,9 +509,9 @@ export async function createInstallmentPlanUseCase(params: {
     for (const entry of resolvedAllocations) {
       let chargeId = entry.existingChargeId;
       if (entry.createData) {
-        chargeId = await dataAccess.memberFeeCharges.create({ ...entry.createData, activePartialPlanId: movementId }, actor.uid);
+        chargeId = await dataAccess.memberFeeCharges.create({ ...entry.createData, ...entry.settlement, activePartialPlanId: movementId }, actor.uid);
       } else if (chargeId) {
-        await dataAccess.memberFeeCharges.update(chargeId, { activePartialPlanId: movementId }, actor.uid);
+        await dataAccess.memberFeeCharges.update(chargeId, { ...entry.settlement, activePartialPlanId: movementId }, actor.uid);
       }
       lockedAllocations.push({ ...entry.allocation, chargeId });
     }
@@ -534,7 +523,7 @@ export async function createInstallmentPlanUseCase(params: {
         originId: movementId,
         metadata: {
           ...(params.input.metadata ?? {}),
-          ...(resolvedAllocations.length > 0 ? { memberFeeRenewalAllocations: lockedAllocations } : {}),
+          ...(resolvedAllocations.length > 0 ? { memberFeeMemberId: allocationMemberId, memberFeeRenewalAllocations: lockedAllocations } : {}),
           installmentPlanId: movementId,
           partialPaymentMode: isFlexiblePartialPlan ? 'flexible' : 'scheduled',
           installmentSchedule: schedule,
@@ -597,6 +586,12 @@ export async function registerInstallmentPaymentUseCase(params: {
     const monthlyInterestAmountsMinor = readNumberArray(root.metadata?.monthlyInterestAmountsMinor);
     const totalAmountMinor = root.installmentTotalAmountMinor ?? root.netAmountMinor;
     const currentPaidAmountMinor = root.installmentPaidAmountMinor ?? 0;
+    if (isMemberFeePlan(root)) {
+      assertCondition(
+        postedPayments.reduce((sum, payment) => sum + payment.netAmountMinor, 0) === currentPaidAmountMinor,
+        'failed-precondition', 'Los abonos efectivos no coinciden con el saldo del plan. Revisalo en Sincronizacion de cuotas.',
+      );
+    }
     const remainingBeforePaymentMinor = Math.max(totalAmountMinor - currentPaidAmountMinor, 0);
     const scheduledAmountMinor = isFlexiblePartialPlan
       ? params.input.amountMinor
@@ -628,14 +623,13 @@ export async function registerInstallmentPaymentUseCase(params: {
     if (completed) {
       memberFeeActions = await prepareCompletedMemberFeeRenewals({
         dataAccess,
-        actorUid: actor.uid,
         root,
         paidAt: params.input.operationDate,
       });
     }
 
     const membershipStatus = completed && root.thirdPartyType === 'member' && root.thirdPartyId
-      ? await prepareMemberFeeStatus(dataAccess, root.thirdPartyId, memberFeeActions.map((action) => ({ id: action.type === 'update' ? action.id : undefined, period: action.data.period, status: action.data.status }))) : null;
+      ? await prepareMemberFeeStatus(dataAccess, root.thirdPartyId, memberFeeActions.map((action) => ({ id: action.id, status: action.data.status }))) : null;
     const movement = await createPostedMovement({
       dataAccess,
       actorUid: actor.uid,

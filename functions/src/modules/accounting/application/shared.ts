@@ -324,6 +324,22 @@ export function toClubAccountingPeriod(date: Date): AccountingPeriod {
   return `${year}-${month}`;
 }
 
+/** Verifica referencias administrativas inequívocas, por ejemplo "c. nov" o "cuota octubre". */
+export function assertMemberFeeNoteMatchesPeriods(notes: string | null | undefined, periods: AccountingPeriod[]) {
+  const uniquePeriods = [...new Set(periods)];
+  if (uniquePeriods.length !== 1 || !notes) return;
+  const firstLine = notes.split(/\r?\n/, 1)[0]?.trim().toLowerCase() ?? '';
+  const match = /^(?:c\.|cuota(?: societaria)?)\s*(ene(?:ro)?|feb(?:rero)?|mar(?:zo)?|abr(?:il)?|may(?:o)?|jun(?:io)?|jul(?:io)?|ago(?:sto)?|sep(?:t(?:iembre)?)?|set(?:iembre)?|oct(?:ubre)?|nov(?:iembre)?|dic(?:iembre)?)\.?(?:\s+(\d{4}))?$/u.exec(firstLine);
+  if (!match) return;
+  const month = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'].indexOf(match[1]!.slice(0, 3).replace('set', 'sep')) + 1;
+  const selected = uniquePeriods[0]!;
+  assertCondition(
+    Number(selected.slice(5, 7)) === month && (!match[2] || selected.slice(0, 4) === match[2]),
+    'invalid-argument',
+    `La nota del cobro indica otro mes distinto de la cuota seleccionada (${selected}). Revisá el período antes de registrar el ingreso.`,
+  );
+}
+
 export function calculateAmountFromBps(baseAmountMinor: number, pctBps: Bps): number {
   return Math.round((baseAmountMinor * pctBps) / 10_000);
 }

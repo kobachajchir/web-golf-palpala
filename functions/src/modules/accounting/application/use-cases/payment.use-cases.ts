@@ -12,6 +12,7 @@ import type { Actor, FinancialMovementDocument, ThirdPartyType } from '../../dom
 import type { AccountingTransactionManager } from '../../domain/ports.js';
 import {
   assertIsRecord,
+  assertMemberFeeNoteMatchesPeriods,
   calculateEarlyPaymentDiscount,
   calculateMembershipRenewalDueDate,
   ensureStaff,
@@ -26,6 +27,7 @@ import {
 import { createPostedMovement } from '../movement-helpers.js';
 import { assertChargeNotLockedByPartialPlan } from '../member-fee-plan-lock.js';
 import { assertCashOperationDateAllowed } from '../cash-closure-guards.js';
+import { resolveStoredPaidAmount } from './member-fee-payment.use-cases.js';
 
 export interface RegisterPaymentInput {
   sourceType: string;
@@ -133,6 +135,11 @@ export async function registerPaymentUseCase(params: {
 
     const category = await dataAccess.financialIncomeCategories.getById(params.input.categoryId);
     assertCondition(category, 'not-found', `No existe financial_income_categories/${params.input.categoryId}.`);
+    assertCondition(
+      (category.id === FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria) === (params.input.sourceType === 'member_fee_charge'),
+      'invalid-argument',
+      'Los cobros de cuota societaria deben vincularse a una cuota concreta. Usa Cobros de socios o Renovaciones.',
+    );
     assertCondition(category.active, 'failed-precondition', `La categoría ${params.input.categoryId} está inactiva.`);
 
     const paymentMethod = await dataAccess.paymentMethods.getById(params.input.paymentMethodId);
@@ -179,6 +186,15 @@ export async function registerPaymentUseCase(params: {
       const memberFeeCharge = await dataAccess.memberFeeCharges.getById(params.input.sourceId);
       assertCondition(memberFeeCharge, 'not-found', `No existe member_fee_charges/${params.input.sourceId}.`);
       memberFeeChargeToPay = memberFeeCharge;
+      assertMemberFeeNoteMatchesPeriods(params.input.notes, [memberFeeCharge.period]);
+      const chargeMemberId = memberFeeCharge.memberId ?? memberFeeCharge.holderMemberId ?? null;
+      assertCondition(chargeMemberId, 'failed-precondition', 'La cuota no tiene socio asociado para validar el cobro.');
+      assertCondition(
+        (!params.input.memberId || params.input.memberId === chargeMemberId)
+          && (!params.input.thirdPartyId || params.input.thirdPartyId === chargeMemberId)
+          && (!params.input.thirdPartyType || params.input.thirdPartyType === 'member'),
+        'invalid-argument', 'El socio del cobro no corresponde a la cuota seleccionada.',
+      );
       if (memberFeeCharge.status === 'pending' || memberFeeCharge.status === 'overdue') {
         await assertChargeNotLockedByPartialPlan(dataAccess, memberFeeCharge);
       }
@@ -203,8 +219,6 @@ export async function registerPaymentUseCase(params: {
         'Solo se pueden cobrar cuotas pendientes o vencidas.',
       );
 
-      const chargeMemberId = memberFeeCharge.memberId ?? memberFeeCharge.holderMemberId ?? null;
-      assertCondition(chargeMemberId, 'failed-precondition', 'La cuota no tiene socio asociado para validar el cobro.');
       const chargeMember = await dataAccess.members.getById(chargeMemberId);
       assertCondition(chargeMember, 'not-found', `No existe members/${chargeMemberId}.`);
       assertCondition(
@@ -228,6 +242,11 @@ export async function registerPaymentUseCase(params: {
         chargePeriod: memberFeeCharge.period,
         operationDate: params.input.operationDate,
       });
+      assertCondition(
+        params.input.grossAmountMinor === memberFeeCharge.finalAmountMinor
+          || params.input.grossAmountMinor === feePaymentSnapshot.paidAmountMinor,
+        'invalid-argument', 'El importe no corresponde al total de la cuota. Para abonos usa Cobros de socios.',
+      );
     }
 
     let handicapChargeId: string | null = null;
@@ -307,7 +326,11 @@ export async function registerPaymentUseCase(params: {
     const memberFeeStatus = memberFeeChargeToPay && feeMemberId
       ? await prepareMemberFeeStatus(dataAccess, feeMemberId, [{ id: memberFeeChargeToPay.id, period: memberFeeChargeToPay.period, status: 'paid' }])
       : null;
-    if (memberFeeChargeToPay) assertCondition((memberFeeChargeToPay.paidClubAmountMinor ?? memberFeeChargeToPay.paidAmountMinor ?? 0) === 0, 'failed-precondition', 'Esta cuota tiene abonos anteriores. Continuá desde Cobros de socios para pagar solamente el saldo.');
+    if (memberFeeChargeToPay) assertCondition(
+      resolveStoredPaidAmount(memberFeeChargeToPay, memberFeeChargeToPay.settlementAmountMinor ?? memberFeeChargeToPay.finalAmountMinor) === 0
+        && !memberFeeChargeToPay.paymentMovementIds?.length && !memberFeeChargeToPay.paidMovementId,
+      'failed-precondition', 'Esta cuota tiene abonos anteriores. Continuá desde Cobros de socios para pagar solamente el saldo.',
+    );
 
     const movement = await createPostedMovement({
       dataAccess,
@@ -397,6 +420,7 @@ export async function registerPaymentUseCase(params: {
           paymentMovementIds: [movement.movementId],
           paymentDiscountPctBps: feePaymentSnapshot?.discountPctBps ?? 0,
           paymentDiscountAmountMinor: feePaymentSnapshot?.discountAmountMinor ?? 0,
+          paymentDiscountMode: feePaymentSnapshot?.discountAmountMinor ? 'automatic' : 'none',
         },
         actor.uid,
       );

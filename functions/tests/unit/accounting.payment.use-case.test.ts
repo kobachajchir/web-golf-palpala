@@ -220,17 +220,19 @@ test('debit_galicia = bancarizado true sin reporte Macro', async () => {
 
 test('debit_macro = bancarizado true + special reporting', async () => {
   const manager = setupPaymentFixture();
+  seedPendingMemberFeeCharge(manager);
 
   const result = await registerPaymentUseCase({
     actor: createAdminActor(),
     input: {
-      sourceType: 'manual_income',
+      sourceType: 'member_fee_charge',
+      sourceId: 'fee-charge-1',
       memberId: 'member-1',
       categoryId: FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria,
       paymentMethodId: PAYMENT_METHOD_IDS.debitMacro,
       paymentReference: 'MACRO-001',
-      grossAmountMinor: 100_000,
-      operationDate: new Date('2026-04-01T00:00:00.000Z'),
+      grossAmountMinor: 11_000_000,
+      operationDate: new Date('2026-05-05T03:00:00.000Z'),
     },
     transactions: manager,
   });
@@ -238,6 +240,33 @@ test('debit_macro = bancarizado true + special reporting', async () => {
   const movement = manager.financialMovements.get(result.movementId);
   assert.equal(movement?.bancarizado, true);
   assert.equal((movement?.metadata as { specialReportingType?: string } | undefined)?.specialReportingType, 'macro_debit');
+  assert.equal(manager.memberFeeCharges.get('fee-charge-1')?.status, 'paid');
+});
+
+test('un ingreso de cuota societaria sin cuota vinculada se rechaza antes de registrar dinero', async () => {
+  const manager = setupPaymentFixture();
+  await assert.rejects(registerPaymentUseCase({
+    actor: createAdminActor(), transactions: manager,
+    input: { sourceType: 'manual_income', categoryId: FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria,
+      memberId: 'member-1', paymentMethodId: PAYMENT_METHOD_IDS.cash,
+      grossAmountMinor: 13_000_000, operationDate: new Date('2026-11-11T15:00:00Z') },
+  }), /cuota concreta/);
+  assert.equal(manager.financialMovements.size, 0);
+});
+
+test('un cobro directo no puede imputar una cuota a otro socio', async () => {
+  const manager = setupPaymentFixture();
+  seedPendingMemberFeeCharge(manager);
+  seedAccountingMember(manager, 'member-2');
+  await assert.rejects(registerPaymentUseCase({
+    actor: createAdminActor(), transactions: manager,
+    input: { sourceType: 'member_fee_charge', sourceId: 'fee-charge-1',
+      memberId: 'member-2', categoryId: FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria,
+      paymentMethodId: PAYMENT_METHOD_IDS.cash, grossAmountMinor: 11_000_000,
+      operationDate: new Date('2026-05-11T15:00:00Z') },
+  }), /no corresponde/);
+  assert.equal(manager.financialMovements.size, 0);
+  assert.equal(manager.memberFeeCharges.get('fee-charge-1')?.status, 'pending');
 });
 
 test('debit_macro solo esta permitido para cuota societaria', async () => {
@@ -503,7 +532,8 @@ test('no permite cobrar cuota pendiente de socio dado de baja', async () => {
   );
 });
 
-test('pronto pago aplica 10% del dia 1 al 10 y actualiza membresia', async () => {
+test('pronto pago aplica 10% del dia 1 al 10 y actualiza membresia', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-05-05T15:00:00Z') });
   const manager = setupPaymentFixture();
   seedPendingMemberFeeCharge(manager);
 
@@ -533,7 +563,8 @@ test('pronto pago aplica 10% del dia 1 al 10 y actualiza membresia', async () =>
   assert.equal(member?.lastFeePaidAmountMinor, 9_900_000);
 });
 
-test('cuota cobrada fuera del periodo no aplica pronto pago pero permite renovar', async () => {
+test('cuota cobrada fuera del periodo no aplica pronto pago ni cancela el mes actual', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-06-05T15:00:00Z') });
   const manager = setupPaymentFixture();
   seedPendingMemberFeeCharge(manager);
 
@@ -565,7 +596,8 @@ test('cuota cobrada fuera del periodo no aplica pronto pago pero permite renovar
   assert.equal(metadata?.isFeePaymentOutsidePeriod, true);
   assert.equal(metadata?.feeChargePeriod, '2026-05');
   assert.equal(metadata?.feePaymentAccountingPeriod, '2026-06');
-  assert.equal(member?.membershipRenewalStatus, 'current');
+  assert.equal(charge?.status, 'paid');
+  assert.equal(member?.membershipRenewalStatus, 'needs_renewal');
 });
 
 test('un cobro agrupa cuotas y admite pago parcial en un solo movimiento', async () => {

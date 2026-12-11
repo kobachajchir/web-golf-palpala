@@ -415,6 +415,7 @@ export function ManualIncomeForm({
           paidAmountMinor: quoteLine.paidAmountMinor,
           discountPctBps: quoteLine.discountPctBps,
           discountAmountMinor: quoteLine.discountAmountMinor,
+          discountMode: quoteLine.discountMode,
           payableAmountMinor: quoteLine.payableAmountMinor,
           lockedByPartialPlan: Boolean(quoteLine.activePartialPlanId),
           partialPlanId: quoteLine.activePartialPlanId,
@@ -451,6 +452,7 @@ export function ManualIncomeForm({
         discountAmountMinor: applyEarlyPaymentDiscount
           ? preview.discountAmountMinor || manualDiscountAmountMinor
           : 0,
+        discountMode: 'none' as const,
         payableAmountMinor: applyEarlyPaymentDiscount
           ? Math.max(renewal.amountMinor - (preview.discountAmountMinor || manualDiscountAmountMinor), 0)
           : renewal.amountMinor,
@@ -804,7 +806,11 @@ export function ManualIncomeForm({
       onNotice({ kind: 'error', message: 'Podés cobrar hasta 100 cuotas por operación. Reducí la selección para continuar.' });
       return;
     }
-    if (shouldManageMemberFeeRenewals && selectedRenewalIds.length === 0) {
+    if (shouldManageMemberFeeRenewals && (!quoteIsCurrent || selectedPendingRenewalLines.some((line) => !line.quoted))) {
+      onNotice({ kind: 'error', message: 'Actualiza los importes de las cuotas antes de confirmar.' });
+      return;
+    }
+    if (shouldManageMemberFeeRenewals && (selectedRenewalIds.length === 0 || selectedPendingRenewalLines.length !== selectedRenewalIds.length)) {
       onNotice({ kind: 'error', message: 'Seleccioná al menos una cuota pendiente para cobrar.' });
       return;
     }
@@ -903,7 +909,7 @@ export function ManualIncomeForm({
                     settlementAmountMinor: renewal.payableAmountMinor,
                     discountPctBps: renewal.discountPctBps,
                     discountAmountMinor: renewal.discountAmountMinor,
-                    discountMode: renewal.discountAmountMinor > 0 ? 'automatic' : 'none',
+                    discountMode: renewal.discountMode,
                   }))
                 : [],
             },

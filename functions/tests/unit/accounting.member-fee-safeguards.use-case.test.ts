@@ -67,6 +67,109 @@ function setup() {
   return manager;
 }
 
+test('un plan societario exige cuotas vinculadas, capital exacto y descuento vigente', async () => {
+  const manager = setup();
+  seedCharge(manager, 'oct-fee', { period: '2026-10', finalAmountMinor: 13_000_000, settlementAmountMinor: 13_000_000, remainingAmountMinor: 13_000_000 });
+  const input = {
+    movementType: 'income' as const, categoryId: FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria,
+    baseAmountMinor: 11_700_000, interestPctBps: 0, operationDate: new Date('2026-10-07T15:00:00Z'),
+    thirdPartyType: 'member' as const, thirdPartyId: 'member-1',
+  };
+  const allocation = { chargeId: 'oct-fee', period: '2026-10', settlementAmountMinor: 11_700_000, discountPctBps: 1000, discountAmountMinor: 1_300_000, discountMode: 'automatic' };
+  const create = (baseAmountMinor: number, allocations: unknown[]) => createInstallmentPlanUseCase({
+    actor: admin(), transactions: manager,
+    input: { ...input, baseAmountMinor, metadata: { memberFeeMemberId: 'member-1', memberFeeRenewalAllocations: allocations } },
+  });
+  await assert.rejects(create(11_700_000, []), /capital/);
+  await assert.rejects(create(10_000_000, [allocation]), /capital/);
+  await assert.rejects(create(10_000_000, [{ ...allocation, settlementAmountMinor: 10_000_000 }]), /importe o descuento/);
+  assert.equal(manager.financialMovements.size, 0);
+  assert.equal(manager.memberFeeCharges.get('oct-fee')?.activePartialPlanId, undefined);
+
+  const plan = await create(11_700_000, [allocation]);
+  assert.equal(manager.memberFeeCharges.get('oct-fee')?.settlementAmountMinor, 11_700_000);
+  seedPaymentMethod(manager, PAYMENT_METHOD_IDS.transferGalicia, { bancarizado: true });
+  const pay = (amountMinor: number, paymentMethodId: string) => registerInstallmentPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { installmentPlanId: plan.installmentPlanId, paymentMethodId, amountMinor,
+      paymentReference: 'TEST-2026-10', operationDate: new Date('2026-10-07T15:00:00Z') },
+  });
+  const first = await pay(10_000_000, PAYMENT_METHOD_IDS.transferGalicia);
+  assert.equal(first.completed, false);
+  assert.equal(manager.memberFeeCharges.get('oct-fee')?.status, 'pending');
+  const second = await pay(1_700_000, PAYMENT_METHOD_IDS.cash);
+  const charge = manager.memberFeeCharges.get('oct-fee');
+  assert.equal(second.completed, true);
+  assert.equal(charge?.status, 'paid');
+  assert.equal(charge?.remainingAmountMinor, 0);
+  assert.equal(charge?.paymentDiscountAmountMinor, 1_300_000);
+  assert.deepEqual(charge?.paymentMovementIds, [first.movementId, second.movementId]);
+});
+
+test('los planes antiguos sin asociacion explicita no aceptan nuevos abonos', async () => {
+  const manager = setup();
+  const now = Timestamp.fromDate(new Date('2026-10-07T15:00:00Z'));
+  manager.financialMovements.set('unlinked-plan', { id: 'unlinked-plan', status: 'pending',
+    movementType: 'income', categoryId: 'cuota_societaria', categoryCodeSnapshot: 'cuota_societaria',
+    thirdPartyType: 'member', thirdPartyId: 'member-1', installmentRole: 'charge',
+    installmentPlanId: 'unlinked-plan', installmentBaseAmountMinor: 11_700_000,
+    installmentTotalAmountMinor: 11_700_000, netAmountMinor: 11_700_000,
+    operationDate: now, metadata: { periodMonth: '2026-10', partialPaymentMode: 'flexible' },
+  } as any);
+  await assert.rejects(registerInstallmentPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { installmentPlanId: 'unlinked-plan', paymentMethodId: 'cash', amountMinor: 1_700_000, operationDate: now.toDate() },
+  }), /Sincronizacion de cuotas/);
+  assert.equal(manager.financialMovements.size, 1);
+});
+
+test('un cobro directo de noviembre cancela exclusivamente noviembre y conserva octubre', async () => {
+  const manager = setup();
+  seedCharge(manager, 'october-fee', { period: '2026-10', finalAmountMinor: 13_000_000 });
+  seedCharge(manager, 'november-fee', { period: '2026-11', finalAmountMinor: 13_000_000 });
+  const result = await registerMemberFeeBatchPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { allocations: [{ chargeId: 'november-fee', amountMinor: 13_000_000 }],
+      paymentMethodId: PAYMENT_METHOD_IDS.cash, operationDate: new Date('2026-11-11T15:00:00Z') },
+  });
+  assert.deepEqual(result.completedChargeIds, ['november-fee']);
+  assert.equal(manager.memberFeeCharges.get('october-fee')?.status, 'pending');
+  assert.equal(manager.memberFeeCharges.get('november-fee')?.status, 'paid');
+  assert.equal(manager.memberFeeCharges.get('november-fee')?.remainingAmountMinor, 0);
+  assert.equal(manager.memberFeeCharges.get('november-fee')?.paidMovementId, result.movementId);
+});
+
+test('una nota de noviembre no permite imputar el cobro a octubre', async () => {
+  const manager = setup();
+  seedCharge(manager, 'october-note', { period: '2026-10', finalAmountMinor: 13_000_000 });
+  seedCharge(manager, 'november-note', { period: '2026-11', finalAmountMinor: 13_000_000 });
+  const input = { paymentMethodId: PAYMENT_METHOD_IDS.cash, operationDate: new Date('2026-11-11T15:00:00Z'), notes: 'c. nov' };
+  await assert.rejects(registerMemberFeeBatchPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { ...input, allocations: [{ chargeId: 'october-note', amountMinor: 13_000_000 }] },
+  }), /otro mes/);
+  assert.equal(manager.financialMovements.size, 0);
+  assert.equal(manager.memberFeeCharges.get('october-note')?.status, 'pending');
+  await registerMemberFeeBatchPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { ...input, allocations: [{ chargeId: 'november-note', amountMinor: 13_000_000 }] },
+  });
+  assert.equal(manager.memberFeeCharges.get('november-note')?.status, 'paid');
+});
+
+test('un mismo cargo no puede cobrarse dos veces al indicarlo por id y por mes', async () => {
+  const manager = setup();
+  seedAccountingMember(manager, 'member-1', { joinedAt: Timestamp.fromDate(new Date('2026-01-01T03:00:00Z')) });
+  seedCharge(manager, 'duplicate-fee', { period: '2026-11' });
+  await assert.rejects(registerMemberFeeBatchPaymentUseCase({
+    actor: admin(), transactions: manager,
+    input: { allocations: [{ chargeId: 'duplicate-fee' }, { memberId: 'member-1', period: '2026-11' }],
+      paymentMethodId: PAYMENT_METHOD_IDS.cash, operationDate: new Date('2026-11-11T15:00:00Z') },
+  }), /misma cuota/);
+  assert.equal(manager.financialMovements.size, 0);
+  assert.equal(manager.memberFeeCharges.get('duplicate-fee')?.status, 'pending');
+});
+
 test('estado familiar: deduplica cuotas del grupo e ignora cargos individuales de otros integrantes', async () => {
   const manager = setup();
   const current = toClubAccountingPeriod(new Date());

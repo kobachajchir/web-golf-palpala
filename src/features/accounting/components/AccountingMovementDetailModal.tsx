@@ -166,6 +166,10 @@ export function AccountingMovementDetailModal({
   const completed = Boolean(rootMovement && (isFlexiblePartialPlan
     ? planRemainingAmountMinor === 0
     : (rootMovement.installmentPaidCount ?? 0) >= installmentCount));
+  const feeAllocations = rootMovement?.metadata?.memberFeeRenewalAllocations;
+  const needsFeeAssociation = rootMovement?.categoryCodeSnapshot === 'cuota_societaria'
+    && (!Array.isArray(feeAllocations) || feeAllocations.length === 0
+      || feeAllocations.some((allocation) => !allocation || typeof allocation.chargeId !== 'string' || !allocation.chargeId));
   useEffect(() => { setInspectedMovement(null); }, [rootMovement?.id]);
   const selectedPaymentMethod = paymentMethods.find((method) => method.id === paymentMethodId) ?? null;
   const nextInstallmentIndex = rootMovement?.installmentPaidCount ?? 0;
@@ -207,6 +211,10 @@ export function AccountingMovementDetailModal({
   const handleInstallmentSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (savingInstallment) return;
+    if (needsFeeAssociation) {
+      setInstallmentError('Asocia las cuotas del plan antes de registrar otro abono.');
+      return;
+    }
     if (!rootMovement || !paymentMethodId) {
       setInstallmentError('Selecciona un medio de pago.');
       return;
@@ -324,7 +332,7 @@ export function AccountingMovementDetailModal({
               {!isFlexiblePartialPlan && <p>{Math.max(installmentCount - paidInstallments.length, 0)} cuotas del cronograma pendientes.</p>}
             </div>
 
-            {rootMovement.categoryCodeSnapshot === 'cuota_societaria' && !Array.isArray(rootMovement.metadata?.memberFeeRenewalAllocations) && <div className="profile-note" role="status">Este plan antiguo todavía no identifica las cuotas cubiertas. Sus abonos se conservan; la asociación por comprobantes está disponible en <a href="/accounting/member-dues?tab=reconciliation">Sincronización de cuotas</a>. No se cancelarán meses por la fecha del pago.</div>}
+            {needsFeeAssociation && <div className="profile-note" role="status">Este plan antiguo todavía no identifica las cuotas cubiertas. Sus abonos se conservan. Antes de registrar otro pago, asociá las cuotas en <a href="/accounting/member-dues?tab=reconciliation">Sincronización de cuotas</a>. Identificador del plan: <strong>{rootMovement.id}</strong>.</div>}
             {!completed && (<>
               {rootMovement && peekOperationKey(installmentPaymentOperationScope(rootMovement.id)) && <button type="button" className="btn-secondary" disabled={savingInstallment} onClick={async () => {
                 const scope = installmentPaymentOperationScope(rootMovement.id);
@@ -358,7 +366,7 @@ export function AccountingMovementDetailModal({
                 } catch (error) { setInstallmentError(accountingErrorMessage(error)); }
                 finally { setSavingInstallment(false); }
               }}>Reintentar el abono original</button>}
-              <form ref={paymentFormRef} className="accounting-entry-form accounting-installment-payment-form" onSubmit={handleInstallmentSubmit}>
+              {!needsFeeAssociation && <form ref={paymentFormRef} className="accounting-entry-form accounting-installment-payment-form" onSubmit={handleInstallmentSubmit}>
                 <div className="accounting-section-header accounting-section-header--plain form-field--wide">
                   <div><p className="eyebrow">{isFlexiblePartialPlan ? 'Nuevo pago parcial' : 'Siguiente cuota'}</p><h4>{isFlexiblePartialPlan ? 'Registrar pago' : `Registrar cuota ${(rootMovement.installmentPaidCount ?? 0) + 1}`}</h4></div>
                 </div>
@@ -390,7 +398,7 @@ export function AccountingMovementDetailModal({
                     {savingInstallment ? 'Registrando...' : isFlexiblePartialPlan ? 'Registrar pago parcial' : 'Registrar cuota'}
                   </button>
                 </div>
-              </form>
+              </form>}
             </>)}
           </section>
           <aside className="master-detail-preview" aria-label="Movimiento asociado" aria-live="polite">

@@ -284,6 +284,7 @@ function parsePaymentAllocations(movement: EntityWithId<FinancialMovementDocumen
     if (!appliedAmountMinor || appliedAmountMinor <= 0) return [];
     return [{
       chargeId: value.chargeId.trim(),
+      period: typeof value.period === 'string' ? value.period : undefined,
       appliedAmountMinor,
       settlementAmountMinor: readNumber(value, 'settlementAmountMinor'),
       discountPctBps: readNumber(value, 'discountPctBps'),
@@ -291,6 +292,20 @@ function parsePaymentAllocations(movement: EntityWithId<FinancialMovementDocumen
       discountMode: readDiscountMode(value),
     }];
   });
+}
+
+function movementMatchesCharge(movement: FinancialMovementDocument, charge: MemberFeeChargeDocument, explicitPeriod?: string) {
+  const memberId = chargeMemberId(charge);
+  const period = explicitPeriod ?? (typeof movement.metadata?.feeChargePeriod === 'string' ? movement.metadata.feeChargePeriod : undefined);
+  return (!movement.thirdPartyId || movement.thirdPartyId === memberId)
+    && (!period || period === charge.period);
+}
+
+function hasValidPaymentAllocations(movement: EntityWithId<FinancialMovementDocument>, allocations: ReturnType<typeof parsePaymentAllocations>) {
+  const raw = movement.metadata?.paymentAllocations;
+  return Array.isArray(raw) && raw.length === allocations.length && allocations.length > 0
+    && new Set(allocations.map((allocation) => allocation.chargeId)).size === allocations.length
+    && allocations.reduce((total, allocation) => total + allocation.appliedAmountMinor, 0) === movementClubAmountMinor(movement);
 }
 
 function getStoredPaidAmount(charge: MemberFeeChargeDocument, settlementAmountMinor: number) {
@@ -346,6 +361,10 @@ export async function reconcileMemberFeeRenewalsUseCase(params: {
     const skipped: Array<{ movementId: string; reason: string }> = [];
     for (const movement of feeMovements) {
       const explicitAllocations = parsePaymentAllocations(movement);
+      if (Array.isArray(movement.metadata?.paymentAllocations) && !hasValidPaymentAllocations(movement, explicitAllocations)) {
+        skipped.push({ movementId: movement.id, reason: 'Las imputaciones del movimiento no coinciden con el importe del cobro.' });
+        continue;
+      }
       if (explicitAllocations.length > 0) {
         for (const allocation of explicitAllocations) {
           let charge = chargeCache.get(allocation.chargeId) ?? null;
@@ -357,9 +376,8 @@ export async function reconcileMemberFeeRenewalsUseCase(params: {
             skipped.push({ movementId: movement.id, reason: `No existe la cuota explicita ${allocation.chargeId}.` });
             continue;
           }
-          const memberId = chargeMemberId(charge);
-          if (movement.thirdPartyId && memberId && movement.thirdPartyId !== memberId) {
-            skipped.push({ movementId: movement.id, reason: `La cuota ${charge.id} pertenece a otro socio.` });
+          if (!movementMatchesCharge(movement, charge, allocation.period)) {
+            skipped.push({ movementId: movement.id, reason: `La cuota ${charge.id} no corresponde al socio o periodo del cobro.` });
             continue;
           }
           allocations.push({ movement, charge, source: 'payment_allocation', ...allocation });
@@ -375,6 +393,10 @@ export async function reconcileMemberFeeRenewalsUseCase(params: {
         }
         if (!charge) {
           skipped.push({ movementId: movement.id, reason: `No existe la cuota de origen ${movement.originId}.` });
+          continue;
+        }
+        if (!movementMatchesCharge(movement, charge)) {
+          skipped.push({ movementId: movement.id, reason: `La cuota ${charge.id} no corresponde al socio o periodo del cobro.` });
           continue;
         }
         allocations.push({
@@ -478,13 +500,14 @@ export async function reconcileMemberFeeRenewalsUseCase(params: {
           || movement.movementType !== 'income'
           || movement.categoryCodeSnapshot !== FINANCIAL_INCOME_CATEGORY_IDS.cuotaSocietaria) return;
         feeMovementById.set(movement.id, movement);
-        const explicitAllocation = parsePaymentAllocations(movement)
-          .find((allocation) => allocation.chargeId === charge.id);
-        if (explicitAllocation) {
+        const parsedAllocations = parsePaymentAllocations(movement);
+        const explicitAllocation = parsedAllocations.find((allocation) => allocation.chargeId === charge.id);
+        if (Array.isArray(movement.metadata?.paymentAllocations)) {
+          if (!explicitAllocation || !hasValidPaymentAllocations(movement, parsedAllocations) || !movementMatchesCharge(movement, charge, explicitAllocation.period)) return;
           relatedAllocations.push({ movement, charge, source: 'payment_allocation', ...explicitAllocation });
           return;
         }
-        if (movement.originCollection !== 'member_fee_charges' || movement.originId !== charge.id) return;
+        if (movement.originCollection !== 'member_fee_charges' || movement.originId !== charge.id || !movementMatchesCharge(movement, charge)) return;
         relatedAllocations.push({
           movement,
           charge,

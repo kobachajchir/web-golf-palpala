@@ -72,6 +72,25 @@ function directivoActor() {
   return createAccountingActor('board-1', ['directivo'], { directivo: true });
 }
 
+test('no concilia un movimiento cuya cuota vinculada corresponde a otro periodo', async () => {
+  const manager = new InMemoryAccountingTransactionManager();
+  seedActiveFinancialConfig(manager);
+  seedAccountingMember(manager, 'member-1');
+  seedCharge(manager);
+  seedLegacyMovement(manager);
+  const movement = manager.financialMovements.get('movement-1')!;
+  movement.originCollection = 'member_fee_charges';
+  movement.originId = 'fee-1';
+  movement.metadata = { ...movement.metadata, feeChargePeriod: '2026-06' };
+  const result = await reconcileMemberFeeRenewalsUseCase({
+    actor: directivoActor(), transactions: manager,
+    input: { period: '2026-05', execute: true, markFullyPaidOnly: false },
+  });
+  assert.equal(result.repairedChargeCount, 0);
+  assert.equal(result.ambiguousCount, 1);
+  assert.equal(manager.memberFeeCharges.get('fee-1')?.status, 'pending');
+});
+
 test('la vista previa encuentra el cobro vinculado sin modificar contabilidad ni cuota', async () => {
   const manager = new InMemoryAccountingTransactionManager();
   seedActiveFinancialConfig(manager);

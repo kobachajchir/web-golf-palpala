@@ -7,6 +7,7 @@ import type { AccountingPeriod, Actor, EntityWithId, MemberFeeChargeDocument, Re
 import type { AccountingDataAccess, AccountingTransactionManager } from '../../domain/ports.js';
 import {
   assertIsRecord,
+  assertMemberFeeNoteMatchesPeriods,
   calculateAmountFromBps,
   calculateEarlyPaymentDiscount,
   calculateMembershipRenewalDueDateFromPeriod,
@@ -68,7 +69,7 @@ function buildReceiptNumber(operationDate: Date, movementId: string): string {
   return `REC-${year}${month}${day}-${movementId.slice(0, 8).toUpperCase()}`;
 }
 
-function resolveStoredPaidAmount(charge: MemberFeeChargeDocument, settlementAmountMinor: number): number {
+export function resolveStoredPaidAmount(charge: MemberFeeChargeDocument, settlementAmountMinor: number): number {
   const paidFromRemaining = typeof charge.remainingAmountMinor === 'number'
     ? settlementAmountMinor - charge.remainingAmountMinor
     : 0;
@@ -102,7 +103,7 @@ type SettlementResolution = {
  * Calculo unico del monto final de una cuota al cobrarla. Lo usan tanto la vista previa
  * como el cobro, para que el saldo mostrado sea exactamente el que el servidor admite.
  */
-function resolveChargeSettlement(params: {
+export function resolveChargeSettlement(params: {
   charge: Pick<MemberFeeChargeDocument, 'finalAmountMinor' | 'period' | 'settlementAmountMinor' | 'paidClubAmountMinor' | 'paidAmountMinor' | 'paymentDiscountAmountMinor' | 'paymentDiscountPctBps' | 'paymentDiscountMode'>;
   config: Parameters<typeof calculateEarlyPaymentDiscount>[0]['config'];
   operationDate: Date;
@@ -254,6 +255,7 @@ export async function registerMemberFeeBatchPaymentUseCase(params: {
     );
 
     const prepared: PreparedAllocation[] = [];
+    const resolvedChargeIds = new Set<string>();
     for (const inputAllocation of params.input.allocations) {
       let createData: ReturnType<typeof buildMemberFeeChargeCreateData> | undefined;
       let charge = inputAllocation.chargeId
@@ -288,6 +290,9 @@ export async function registerMemberFeeBatchPaymentUseCase(params: {
         }
       }
       assertCondition(charge, 'not-found', `No existe member_fee_charges/${inputAllocation.chargeId ?? allocationIdentity(inputAllocation)}.`);
+      // A charge ID and a member/period request may resolve to the same document.
+      assertCondition(!resolvedChargeIds.has(charge.id), 'invalid-argument', 'La misma cuota no puede incluirse dos veces en el cobro.');
+      resolvedChargeIds.add(charge.id);
       assertCondition(
         charge.status === 'pending' || charge.status === 'overdue',
         'failed-precondition',
@@ -336,6 +341,7 @@ export async function registerMemberFeeBatchPaymentUseCase(params: {
     }
 
     const memberIds = new Set(prepared.map((allocation) => allocation.memberId));
+    assertMemberFeeNoteMatchesPeriods(params.input.notes, prepared.map((allocation) => allocation.charge.period));
     assertCondition(memberIds.size === 1, 'invalid-argument', 'Un cobro multiple solo puede corresponder a un mismo socio.');
     const memberId = prepared[0]!.memberId;
     const paymentMember = await dataAccess.members.getById(memberId);
