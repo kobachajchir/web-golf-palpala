@@ -132,3 +132,12 @@ La revisión del historial confirmó dos regresiones: `b95d299` exigía que la c
 - Los acuerdos de saldo ya almacenados y los planes activos se conservan. La validación de un nuevo plan admite el modo manual y sigue comprobando los importes contra el servidor.
 - Se actualizó la expectativa de la prueba existente que rechazaba el descuento explícito del mes actual fuera de plazo. No se ejecutaron pruebas, compilaciones ni cobros reales.
 - El espacio de trabajo ya contenía modificaciones contables pendientes. Se preservaron y no se publicó una nueva versión durante esta corrección.
+
+
+#### Publicación posterior autorizada (11/12/2026)
+
+- `a0c3005` conserva por separado los ajustes contables previos de imputación, conciliación y planes parciales.
+- `8fd0319` restaura la casilla de pronto pago del mes actual y el descuento manual fuera del plazo.
+- Ambos commits se subieron a `origin/ImplementingSystem`. Se publicaron primero las 12 entradas compatibles de las seis funciones afectadas (cotización, cobro directo, cobro múltiple, conciliación, creación de plan y registro de abono), y luego Hosting en `https://webgolfclub.web.app`. Ambos despliegues finalizaron con `Deploy complete!`.
+- Se reinstalaron las dependencias desde los archivos de bloqueo porque no estaban disponibles en esta PC. Pasaron las compilaciones de publicación de web y funciones. No se ejecutaron tests ni validaciones funcionales, scripts de reparación o cobros reales.
+- Los artefactos generados y los archivos locales que ya estaban pendientes se conservaron fuera de estos commits.
