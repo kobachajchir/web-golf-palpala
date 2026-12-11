@@ -120,3 +120,15 @@ No se efectuaron cobros, anulaciones ni asociaciones de cuotas en producción. E
 - Consulta de solo lectura: los reportes guardados conservan sus títulos; no se encontraron solicitudes recientes de generación ni errores de ejecución en los registros consultados. No se afirma haber reproducido el bloqueo reportado por el cliente ni haber confirmado su causa en el backend.
 - Para cuotas futuras se muestra el descuento automático y su importe en lugar de una casilla deshabilitada. La casilla opcional del mes actual solo aparece dentro de su plazo. No cambia el cálculo del servidor.
 - No se ejecutaron tests ni recorridos funcionales nuevos en esta corrección, de acuerdo con la instrucción del usuario. La compilación se realiza únicamente para preparar la publicación web.
+
+
+### Restauración del pronto pago manual fuera de fecha (11/12/2026)
+
+La revisión del historial confirmó dos regresiones: `b95d299` exigía que la cuota calificara por fecha incluso con una elección manual explícita; `b0db495` ocultó la casilla después del vencimiento. Se restituye la elección para la cuota del mes actual sin revertir los otros cambios contables.
+
+- Dentro del plazo, la casilla aparece marcada por defecto y se puede desmarcar.
+- Fuera del plazo, aparece desmarcada por defecto y se puede marcar manualmente. El servidor aplica el porcentaje configurado y registra el modo `manual`; la vista previa y la confirmación usan el mismo cálculo.
+- Los meses futuros mantienen su descuento automático, independiente de la casilla. Las cuotas de meses anteriores mantienen el tratamiento vigente; esta restauración no extiende el descuento manual a períodos atrasados.
+- Los acuerdos de saldo ya almacenados y los planes activos se conservan. La validación de un nuevo plan admite el modo manual y sigue comprobando los importes contra el servidor.
+- Se actualizó la expectativa de la prueba existente que rechazaba el descuento explícito del mes actual fuera de plazo. No se ejecutaron pruebas, compilaciones ni cobros reales.
+- El espacio de trabajo ya contenía modificaciones contables pendientes. Se preservaron y no se publicó una nueva versión durante esta corrección.

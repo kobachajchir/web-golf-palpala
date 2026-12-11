@@ -140,10 +140,10 @@ export function resolveChargeSettlement(params: {
   let discountPctBps = 0;
   let discountAmountMinor = 0;
   let discountMode: SettlementResolution['discountMode'] = 'none';
-  if (params.applyEarlyPaymentDiscount === true && isCurrentPeriodCharge && preview.qualifies) {
+  if (params.applyEarlyPaymentDiscount === true && isCurrentPeriodCharge) {
     discountPctBps = params.config.earlyPaymentDiscountPctBps ?? 0;
     discountAmountMinor = calculateAmountFromBps(charge.finalAmountMinor, discountPctBps);
-    discountMode = 'automatic';
+    discountMode = preview.qualifies ? 'automatic' : 'manual';
   } else if (preview.qualifies && (charge.period > paymentAccountingPeriod || params.applyEarlyPaymentDiscount === undefined)) {
     discountPctBps = preview.discountPctBps;
     discountAmountMinor = preview.discountAmountMinor;

@@ -248,7 +248,7 @@ async function resolvePlanAllocationsForLock(params: {
       charge: snapshot,
       config,
       operationDate: params.operationDate,
-      applyEarlyPaymentDiscount: allocation.discountMode === 'automatic',
+      applyEarlyPaymentDiscount: allocation.discountMode !== 'none',
     });
     const previouslyPaid = resolveStoredPaidAmount(snapshot as MemberFeeChargeDocument, quote.settlementAmountMinor);
     const available = quote.settlementAmountMinor - previouslyPaid;

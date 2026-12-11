@@ -45,7 +45,7 @@ function seedPendingCharge(
   });
 }
 
-test('despues del dia limite no fuerza descuentos en cuotas actuales ni atrasadas', async () => {
+test('despues del dia limite admite pronto pago manual en el mes actual y conserva cuotas atrasadas', async () => {
   const manager = new InMemoryAccountingTransactionManager();
   seedActiveFinancialConfig(manager);
   seedAccountingMember(manager, 'member-1');
@@ -69,12 +69,13 @@ test('despues del dia limite no fuerza descuentos en cuotas actuales ni atrasada
     transactions: manager,
   });
 
-  assert.equal(result.netAmountMinor, 22_000_000);
-  assert.equal(result.grossAmountMinor, 22_000_000);
+  assert.equal(result.netAmountMinor, 20_900_000);
+  assert.equal(result.grossAmountMinor, 20_900_000);
   assert.equal(manager.memberFeeCharges.get('fee-overdue')?.paymentDiscountAmountMinor, 0);
   assert.equal(manager.memberFeeCharges.get('fee-overdue')?.paidClubAmountMinor, 11_000_000);
-  assert.equal(manager.memberFeeCharges.get('fee-current')?.paymentDiscountAmountMinor, 0);
-  assert.equal(manager.memberFeeCharges.get('fee-current')?.paidClubAmountMinor, 11_000_000);
+  assert.equal(manager.memberFeeCharges.get('fee-current')?.paymentDiscountAmountMinor, 1_100_000);
+  assert.equal(manager.memberFeeCharges.get('fee-current')?.paymentDiscountMode, 'manual');
+  assert.equal(manager.memberFeeCharges.get('fee-current')?.paidClubAmountMinor, 9_900_000);
   assert.equal(manager.financialMovements.size, 1);
 });
 

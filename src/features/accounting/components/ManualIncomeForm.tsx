@@ -1338,21 +1338,22 @@ export function ManualIncomeForm({
                     <p>El descuento del adelanto se aplica automáticamente en cada cuota. No necesitás activar una casilla.</p>
                   </div>
                 )}
-                {selectedCurrentPeriod && (currentEarlyPaymentWindowOpen ? (
+                {selectedCurrentPeriod && (
                   <label className="checkbox-row renewal-payment-discount-toggle">
                     <input
                       type="checkbox"
+                      name="applyEarlyPaymentDiscount"
                       checked={applyEarlyPaymentDiscount}
                       onChange={(event) => setApplyEarlyPaymentDiscount(event.target.checked)}
                     />
                     <span>
                       Aplicar pronto pago al mes actual ({formatBps(activeConfig?.earlyPaymentDiscountPctBps ?? 0)})
-                      <small>Disponible hasta el día {activeConfig?.earlyPaymentDiscountDayOfMonth ?? 10}. Esta opción no modifica los descuentos de meses adelantados.</small>
+                      <small>{currentEarlyPaymentWindowOpen
+                        ? `Se aplica por defecto hasta el día ${activeConfig?.earlyPaymentDiscountDayOfMonth ?? 10}. Podés desmarcarlo si corresponde.`
+                        : `El plazo finalizó el día ${activeConfig?.earlyPaymentDiscountDayOfMonth ?? 10}. Está desmarcado por defecto; podés marcarlo para aplicar el descuento manualmente.`} Los meses adelantados mantienen su descuento automático. Los importes ya acordados en abonos o planes se conservan.</small>
                     </span>
                   </label>
-                ) : (
-                  <p className="profile-note">El plazo de pronto pago del mes actual finalizó el día {activeConfig?.earlyPaymentDiscountDayOfMonth ?? 10}. Los meses adelantados mantienen su descuento automático.</p>
-                ))}
+                )}
                 {selectedPendingRenewalLines.length === 0 && <p className="profile-note">Seleccioná las cuotas para ver sus descuentos y el total a cobrar.</p>}
                 {selectedPendingRenewalLines.length === 1 && (
                   <details><summary>Opciones avanzadas: ajustar saldo</summary><label className="checkbox-row renewal-payment-discount-toggle">
